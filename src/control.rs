@@ -405,52 +405,109 @@ fn dispatch(state: &Arc<DaemonState>, req: ControlRequest) -> ControlResponse {
         } => {
             state.wait_for_unlock();
             let pw = password.map(Zeroizing::new);
-            let bytes = match fs::read(&file) {
+            let path = std::path::Path::new(&file);
+            let bytes = match crate::migrate::read_bounded(path) {
                 Ok(b) => b,
-                Err(e) => return err(format!("reading '{file}': {e}")),
+                Err(e) => return err(format!("{e:#}")),
             };
             let detected = if format == "auto" {
-                if bytes.starts_with(crate::format::MAGIC) {
-                    "recsecret"
+                crate::migrate::detect_format(&bytes)
+            } else if format == "gnome" {
+                if bytes.starts_with(crate::migrate::gnome::BINARY_MAGIC) {
+                    "gnome-binary"
                 } else {
-                    "unknown"
+                    "gnome-plaintext"
                 }
             } else {
                 format.as_str()
             };
-            if detected != "recsecret" {
-                return err(format!("unsupported import format '{detected}'"));
-            }
-            let parsed = match parse_envelope(&bytes) {
-                Ok(p) => p,
-                Err(ParseError::NewerVersion(v)) => {
-                    return err(format!("import file uses newer format version {v}"));
-                }
-                Err(ParseError::Invalid(e)) => return err(e),
-            };
-            let Some(ref pw) = pw else {
-                return err("missing import file password".to_string());
-            };
-            if pw.is_empty() {
-                return err("password cannot be empty".to_string());
-            }
-            let key = match try_unlock_password(&parsed.header, pw.as_bytes()) {
-                Ok(Some(k)) => k,
-                Ok(None) => return err("wrong password for import file".to_string()),
-                Err(e) => return err(format!("{e:#}")),
-            };
-            let imported = match decrypt_payload(&parsed, &key) {
-                Ok(p) => p,
-                Err(e) => return err(format!("{e:#}")),
-            };
 
+            if detected == "recsecret" {
+                let parsed = match parse_envelope(&bytes) {
+                    Ok(p) => p,
+                    Err(ParseError::NewerVersion(v)) => {
+                        return err(format!("import file uses newer format version {v}"));
+                    }
+                    Err(ParseError::Invalid(e)) => return err(e),
+                };
+                let Some(ref pw) = pw else {
+                    return err("missing import file password".to_string());
+                };
+                if pw.is_empty() {
+                    return err("password cannot be empty".to_string());
+                }
+                let key = match try_unlock_password(&parsed.header, pw.as_bytes()) {
+                    Ok(Some(k)) => k,
+                    Ok(None) => return err("wrong password for import file".to_string()),
+                    Err(e) => return err(format!("{e:#}")),
+                };
+                let imported = match decrypt_payload(&parsed, &key) {
+                    Ok(p) => p,
+                    Err(e) => return err(format!("{e:#}")),
+                };
+
+                let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
+                if g.store.is_lost() {
+                    let _ = g.store.archive_lost_files();
+                    if let Err(e) = g.store.initialize_with_password(pw.as_bytes()) {
+                        return err(format!("{e:#}"));
+                    }
+                } else if g.store.state() == StoreState::NoneYet {
+                    if let Err(e) = g.store.initialize_with_password(pw.as_bytes()) {
+                        return err(format!("{e:#}"));
+                    }
+                }
+                if !g.store.is_unlocked() {
+                    return err("store is locked".to_string());
+                }
+                let mut count = 0usize;
+                for col in &imported.collections {
+                    for it in &col.items {
+                        if let Err(e) = g.store.set_item(
+                            &col.id,
+                            &it.label,
+                            &it.item_type,
+                            &it.content_type,
+                            it.attributes.clone(),
+                            &it.secret,
+                            true,
+                        ) {
+                            return err(format!("{e:#}"));
+                        }
+                        count += 1;
+                    }
+                }
+                return ok_val(serde_json::json!({
+                    "imported": count,
+                    "format": "recsecret",
+                    "unreadable": [],
+                }));
+            }
+
+            let pw_bytes: &[u8] = pw.as_deref().map(|s| s.as_bytes()).unwrap_or(&[]);
+            let report = match crate::migrate::read_external(path, &bytes, detected, pw_bytes) {
+                Ok(r) => r,
+                Err(e) => return err(format!("{e:#}")),
+            };
             let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.store.is_lost() {
+                let Some(ref pw) = pw else {
+                    return err("store is lost; password is required to initialize a new store".to_string());
+                };
+                if pw.is_empty() {
+                    return err("password cannot be empty".to_string());
+                }
                 let _ = g.store.archive_lost_files();
                 if let Err(e) = g.store.initialize_with_password(pw.as_bytes()) {
                     return err(format!("{e:#}"));
                 }
             } else if g.store.state() == StoreState::NoneYet {
+                let Some(ref pw) = pw else {
+                    return err("store does not exist yet; password is required".to_string());
+                };
+                if pw.is_empty() {
+                    return err("password cannot be empty".to_string());
+                }
                 if let Err(e) = g.store.initialize_with_password(pw.as_bytes()) {
                     return err(format!("{e:#}"));
                 }
@@ -459,23 +516,28 @@ fn dispatch(state: &Arc<DaemonState>, req: ControlRequest) -> ControlResponse {
                 return err("store is locked".to_string());
             }
             let mut count = 0usize;
-            for col in &imported.collections {
-                for it in &col.items {
-                    if let Err(e) = g.store.set_item(
-                        &col.id,
-                        &it.label,
-                        &it.item_type,
-                        &it.content_type,
-                        it.attributes.clone(),
-                        &it.secret,
-                        true,
-                    ) {
-                        return err(format!("{e:#}"));
-                    }
-                    count += 1;
+            for it in &report.items {
+                if let Err(e) = g.store.set_item(
+                    "login",
+                    &it.label,
+                    &it.item_type,
+                    &it.content_type,
+                    it.attributes.clone(),
+                    &it.secret,
+                    true,
+                ) {
+                    return err(format!("{e:#}"));
                 }
+                count += 1;
             }
-            ok_val(serde_json::json!({ "imported": count, "format": "recsecret" }))
+            for u in &report.unreadable {
+                g.store.add_notice(u.clone());
+            }
+            ok_val(serde_json::json!({
+                "imported": count,
+                "format": report.format,
+                "unreadable": report.unreadable,
+            }))
         }
         ControlRequest::StartNew { password } => {
             let pw = Zeroizing::new(password);

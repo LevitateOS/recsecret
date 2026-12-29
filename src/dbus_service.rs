@@ -1397,10 +1397,11 @@ async fn complete_all_waiting_prompts(
             PromptAction::UnlockObjects { paths } => {
                 let mut resolved = Vec::new();
                 for p in paths {
-                    if let Some(ls) = {
+                    let ls_opt = {
                         let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
                         g.locked_searches.remove(&p)
-                    } {
+                    };
+                    if let Some(ls) = ls_opt {
                         let _ = conn
                             .object_server()
                             .remove::<LockedPlaceholderItemIface, _>(p.as_str())

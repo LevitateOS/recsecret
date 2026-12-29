@@ -7,6 +7,8 @@
 //! `xscreensaver`, or uid 0. Never waits longer than 2 seconds and never
 //! refuses a login (`PAM_IGNORE` on every path).
 
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
 use std::ffi::{CStr, CString};
 use std::io::Write;
 use std::os::unix::net::UnixStream;
@@ -402,7 +404,9 @@ pub extern "C" fn pam_sm_open_session(
             return;
         }
         let is_guest = has_arg(argc, argv, "guest") || user.uid == GUEST_UID || user.name == "guest";
-        let is_autologin = has_arg(argc, argv, "autologin");
+        let is_autologin = has_arg(argc, argv, "autologin")
+            || get_item_bytes(pamh, PAM_SERVICE)
+                .is_some_and(|s| s.as_slice() == b"reclogin-autologin");
         let (rdir, dbus) = runtime_and_bus(pamh, &user);
 
         if is_guest {

@@ -335,13 +335,14 @@ pub fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Import { file, format } => {
-            let bytes = std::fs::read(&file)
-                .with_context(|| format!("reading '{}'", file.display()))?;
+            let bytes = crate::migrate::read_bounded(&file)?;
             let detected = if format == "auto" {
-                if bytes.starts_with(crate::format::MAGIC) {
-                    "recsecret"
+                crate::migrate::detect_format(&bytes)
+            } else if format == "gnome" {
+                if bytes.starts_with(crate::migrate::gnome::BINARY_MAGIC) {
+                    "gnome-binary"
                 } else {
-                    "unknown"
+                    "gnome-plaintext"
                 }
             } else {
                 format.as_str()
@@ -387,13 +388,67 @@ pub fn run(cli: Cli) -> Result<()> {
                         Ok(n)
                     })?;
                     if cli.json {
-                        println!("{}", json!({ "imported": count, "format": "recsecret" }));
+                        println!("{}", json!({ "imported": count, "format": "recsecret", "unreadable": [] }));
                     } else {
                         println!("imported {count} item(s)");
                     }
                 }
-                "gnome" | "kde" => {
-                    bail!("{detected} import reader is added in step 5");
+                "gnome-plaintext" | "gnome-binary" | "kde" => {
+                    let pw = if detected == "gnome-plaintext" {
+                        None
+                    } else {
+                        Some(read_password("Import file password: ")?)
+                    };
+                    let pw_bytes: &[u8] = pw.as_deref().map(|s| s.as_bytes()).unwrap_or(&[]);
+                    let report = crate::migrate::read_external(&file, &bytes, detected, pw_bytes)?;
+                    let count = store.with_dir_lock(|s| {
+                        s.reload_if_changed()?;
+                        if s.is_lost() {
+                            let _ = s.archive_lost_files()?;
+                            let init_pw = match pw.as_ref() {
+                                Some(p) => p.clone(),
+                                None => read_password("New store password: ")?,
+                            };
+                            s.initialize_with_password(init_pw.as_bytes())?;
+                        } else if !s.has_disk_store() {
+                            let init_pw = match pw.as_ref() {
+                                Some(p) => p.clone(),
+                                None => read_password("New store password: ")?,
+                            };
+                            s.initialize_with_password(init_pw.as_bytes())?;
+                        } else if !s.is_unlocked() {
+                            unlock_store_for_cli(s, false, false)?;
+                        }
+                        let mut n = 0usize;
+                        for it in &report.items {
+                            s.set_item(
+                                "login",
+                                &it.label,
+                                &it.item_type,
+                                &it.content_type,
+                                it.attributes.clone(),
+                                &it.secret,
+                                true,
+                            )?;
+                            n += 1;
+                        }
+                        for u in &report.unreadable {
+                            s.add_notice(u.clone());
+                        }
+                        Ok(n)
+                    })?;
+                    if cli.json {
+                        println!("{}", json!({
+                            "imported": count,
+                            "format": report.format,
+                            "unreadable": report.unreadable,
+                        }));
+                    } else {
+                        println!("imported {count} item(s) ({})", report.format);
+                        for u in &report.unreadable {
+                            println!("unreadable: {u}");
+                        }
+                    }
                 }
                 other => {
                     bail!("unsupported import format '{other}'");
@@ -658,11 +713,27 @@ fn try_cli_via_daemon(cli: &Cli) -> Result<Option<()>> {
             let _ = status_res?;
             let abs = std::fs::canonicalize(file)
                 .with_context(|| format!("resolving '{}'", file.display()))?;
-            let pw = read_password("Import file password: ")?.to_string();
+            let probe = crate::migrate::read_bounded(&abs)?;
+            let detected = if format == "auto" {
+                crate::migrate::detect_format(&probe)
+            } else if format == "gnome" {
+                if probe.starts_with(crate::migrate::gnome::BINARY_MAGIC) {
+                    "gnome-binary"
+                } else {
+                    "gnome-plaintext"
+                }
+            } else {
+                format.as_str()
+            };
+            let pw = if detected == "gnome-plaintext" {
+                None
+            } else {
+                Some(read_password("Import file password: ")?.to_string())
+            };
             let req = ControlRequest::Import {
                 file: abs.display().to_string(),
                 format: format.clone(),
-                password: Some(pw),
+                password: pw,
             };
             let resp = try_send(&req).context("control socket disappeared")??;
             if !resp.ok {
@@ -676,6 +747,13 @@ fn try_cli_via_daemon(cli: &Cli) -> Result<Option<()>> {
                     "imported {} item(s)",
                     data.get("imported").and_then(|v| v.as_u64()).unwrap_or(0)
                 );
+                if let Some(arr) = data.get("unreadable").and_then(|v| v.as_array()) {
+                    for u in arr {
+                        if let Some(s) = u.as_str() {
+                            println!("unreadable: {s}");
+                        }
+                    }
+                }
             }
             Ok(Some(()))
         }

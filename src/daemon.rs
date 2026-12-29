@@ -208,8 +208,53 @@ impl DaemonState {
 
             if init_new {
                 let mut guard = me.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if !password.is_empty() {
-                    let _ = guard.store.initialize_with_password(&password);
+                if !password.is_empty() && guard.store.initialize_with_password(&password).is_ok() {
+                    // Auto-migrate legacy GNOME/KDE stores on first password login (K0, §9).
+                    // Source files are opened read-only and never modified or deleted.
+                    if let Ok(home) = std::env::var("HOME") {
+                        for (legacy_path, fmt) in crate::migrate::auto_migrate_paths(std::path::Path::new(&home)) {
+                            let bytes = match crate::migrate::read_bounded(&legacy_path) {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    guard.store.add_notice(format!(
+                                        "could not read legacy store '{}': {e}",
+                                        legacy_path.display()
+                                    ));
+                                    continue;
+                                }
+                            };
+                            match crate::migrate::read_external(&legacy_path, &bytes, fmt, &password) {
+                                Ok(report) => {
+                                    for it in &report.items {
+                                        if let Err(e) = guard.store.set_item(
+                                            "login",
+                                            &it.label,
+                                            &it.item_type,
+                                            &it.content_type,
+                                            it.attributes.clone(),
+                                            &it.secret,
+                                            true,
+                                        ) {
+                                            guard.store.add_notice(format!(
+                                                "could not import '{}' from '{}': {e}",
+                                                it.label,
+                                                legacy_path.display()
+                                            ));
+                                        }
+                                    }
+                                    for u in report.unreadable {
+                                        guard.store.add_notice(u);
+                                    }
+                                }
+                                Err(e) => {
+                                    guard.store.add_notice(format!(
+                                        "could not migrate '{}': {e}",
+                                        legacy_path.display()
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
                 guard.unlock_in_flight = false;
                 me.wake_sync_locked(&mut guard);

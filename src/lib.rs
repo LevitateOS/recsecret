@@ -5,6 +5,7 @@ pub mod dbus_service;
 pub mod dh;
 pub mod format;
 pub mod mem;
+pub mod migrate;
 pub mod sandbox;
 pub mod states;
 pub mod store;
