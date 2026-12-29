@@ -5,7 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-description = "PAM module for recsecret (placeholder until step 3)"
+description = "PAM module for recsecret: unlocks the store at login and renews the lock on password changes"
 repository = "https://github.com/LevitateOS/recsecret"
 
 [lib]

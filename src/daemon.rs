@@ -265,19 +265,20 @@ impl DaemonState {
             if let Some(mut s) = opened_store {
                 // If store has only an account lock (from an earlier autologin), open it
                 // and attach the login password lock cleanly instead of reporting K3.
-                if s.has_account_lock() && !s.has_password_lock() {
-                    if matches!(s.unlock_with_account(), Ok(true)) {
-                        if !password.is_empty() {
-                            let _ = s.ensure_password_lock(&password);
-                        }
-                        let mut guard = me.inner.lock().unwrap_or_else(|e| e.into_inner());
-                        guard.store = s;
-                        guard.pending_login_password = None;
-                        guard.unlock_in_flight = false;
-                        me.wake_sync_locked(&mut guard);
-                        me.unlock_cv.notify_all();
-                        return;
+                if s.has_account_lock()
+                    && !s.has_password_lock()
+                    && matches!(s.unlock_with_account(), Ok(true))
+                {
+                    if !password.is_empty() {
+                        let _ = s.ensure_password_lock(&password);
                     }
+                    let mut guard = me.inner.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.store = s;
+                    guard.pending_login_password = None;
+                    guard.unlock_in_flight = false;
+                    me.wake_sync_locked(&mut guard);
+                    me.unlock_cv.notify_all();
+                    return;
                 }
 
                 let mut state_mismatch = false;

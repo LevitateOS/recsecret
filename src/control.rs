@@ -164,6 +164,7 @@ pub fn bind_control_server() -> Result<(ServeLock, UnixListener)> {
     let lock_path = dir.join("serve.lock");
     let lock_file = OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .mode(0o600)

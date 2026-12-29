@@ -1618,6 +1618,7 @@ fn mutate_item(
         .map_err(|e| err_failed(format!("{e:#}")))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn save_disk_item(
     state: &Arc<DaemonState>,
     col_id: &str,
@@ -1931,7 +1932,7 @@ pub async fn run_dbus_service(state: Arc<DaemonState>) -> anyhow::Result<()> {
     let conn_watch = conn.clone();
     let state_watch = Arc::clone(&state);
     std::thread::spawn(move || {
-        let _ = zbus::block_on(async move {
+        zbus::block_on(async move {
             let Ok(proxy) = zbus::fdo::DBusProxy::new(&conn_watch).await else {
                 return;
             };

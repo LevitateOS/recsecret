@@ -73,6 +73,7 @@ impl DirLock {
         let lock_path = dir.join(".lock");
         let file = OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .mode(0o600)
@@ -796,6 +797,7 @@ impl Store {
         Ok(None)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn set_item(
         &mut self,
         collection: &str,

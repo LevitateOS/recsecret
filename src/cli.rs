@@ -788,10 +788,8 @@ fn unlock_store_for_cli(store: &mut Store, prefer_account: bool, force_tty: bool
     if st == StoreState::Newer || st == StoreState::NoneYet {
         bail!("{}", st.person_text());
     }
-    if prefer_account || store.has_account_lock() {
-        if store.unlock_with_account()? {
-            return Ok(());
-        }
+    if (prefer_account || store.has_account_lock()) && store.unlock_with_account()? {
+        return Ok(());
     }
     let pw = if force_tty {
         read_password_tty("Password: ")?
