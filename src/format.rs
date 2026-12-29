@@ -240,6 +240,9 @@ fn lock_aad(version: u32, kind: &str, id: &str, material: &[u8]) -> Vec<u8> {
 }
 
 pub fn wrap_password_lock(id: String, master_key: &MasterKey, password: &[u8]) -> Result<LockEntry> {
+    if password.is_empty() {
+        bail!("password cannot be empty");
+    }
     let mut salt = [0u8; 32];
     let mut nonce = [0u8; 24];
     rand::rngs::OsRng.fill_bytes(&mut salt);

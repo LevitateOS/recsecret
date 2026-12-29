@@ -1,13 +1,19 @@
 use anyhow::{bail, Context, Result};
+use base64::Engine;
 use clap::{Parser, Subcommand};
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
+use zeroize::Zeroizing;
 
+use crate::control::{bind_control_server, spawn_control_accept_loop, try_send, ControlRequest};
+use crate::daemon::DaemonState;
+use crate::dbus_service::run_dbus_service;
 use crate::format::{parse_envelope, ParseError, MAX_SECRET_BYTES};
-use crate::mem::{read_password, read_secret_bytes};
-use crate::states::QuestionState;
+use crate::mem::{read_password, read_password_tty, read_secret_bytes};
+use crate::sandbox::apply_openrc_sandbox;
+use crate::states::{QuestionState, StoreState};
 use crate::store::{default_store_dir, Store};
 
 #[derive(Parser, Debug)]
@@ -94,6 +100,12 @@ pub enum Command {
     },
     /// Archive an unreadable or K3 store aside and start a fresh store.
     StartNew,
+    /// Run the Secret Service D-Bus daemon and control socket.
+    Serve {
+        /// Run purely in memory (guest sessions). Nothing is read or written to disk.
+        #[arg(long)]
+        ephemeral: bool,
+    },
 }
 
 fn parse_attrs(raw: &[String]) -> Result<BTreeMap<String, String>> {
@@ -108,6 +120,28 @@ fn parse_attrs(raw: &[String]) -> Result<BTreeMap<String, String>> {
 }
 
 pub fn run(cli: Cli) -> Result<()> {
+    if let Command::Serve { ephemeral } = cli.command {
+        // Review item 6: acquire exclusive serve.lock and bind control socket before
+        // touching anything or spawning threads.
+        let (_serve_lock, listener) = bind_control_server()?;
+        // Review item 18: install seccomp with SECCOMP_FILTER_FLAG_TSYNC BEFORE spawning
+        // any worker thread, and fail loudly if it cannot be applied.
+        apply_openrc_sandbox().context("applying OpenRC seccomp sandbox")?;
+        let store = if ephemeral {
+            Store::ephemeral()
+        } else {
+            Store::open(default_store_dir()?)?
+        };
+        let state = DaemonState::new(store);
+        spawn_control_accept_loop(listener, state.clone());
+        return zbus::block_on(run_dbus_service(state));
+    }
+
+    // Route through running `recsecret serve` over control socket (including `import`).
+    if let Some(handled) = try_cli_via_daemon(&cli)? {
+        return Ok(handled);
+    }
+
     let dir = default_store_dir()?;
     let mut store = Store::open(dir)?;
 
@@ -153,7 +187,7 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::List { collection, attrs } => {
             let attrs = parse_attrs(&attrs)?;
-            unlock_store_for_cli(&mut store, false)?;
+            unlock_store_for_cli(&mut store, false, false)?;
             let items = store.list_items(collection.as_deref(), &attrs)?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&items)?);
@@ -167,7 +201,7 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::Get { name, attrs, show } => {
             let attrs = parse_attrs(&attrs)?;
-            unlock_store_for_cli(&mut store, false)?;
+            unlock_store_for_cli(&mut store, false, false)?;
             let Some((summary, secret)) = store.get_item(&name, &attrs)? else {
                 bail!("item '{name}' not found");
             };
@@ -177,7 +211,6 @@ pub fn run(cli: Cli) -> Result<()> {
                     let s = std::str::from_utf8(&secret)
                         .map(|t| json!(t))
                         .unwrap_or_else(|_| {
-                            use base64::Engine;
                             json!(base64::engine::general_purpose::STANDARD.encode(&*secret))
                         });
                     println!(
@@ -220,32 +253,43 @@ pub fn run(cli: Cli) -> Result<()> {
             account_lock,
         } => {
             let attrs = parse_attrs(&attrs)?;
+            let stdin_was_pipe = !io::stdin().is_terminal();
             let secret = read_secret_bytes("Secret: ", MAX_SECRET_BYTES)?;
-            if store.state() == crate::states::StoreState::Newer {
+            if store.state() == StoreState::Newer {
                 bail!("{}", store.state().person_text());
             }
-            if !store.is_unlocked() {
-                if store.dir().is_some_and(|d| d.join("store").exists()) {
-                    unlock_store_for_cli(&mut store, account_lock)?;
-                } else if account_lock {
-                    store.initialize_with_account()?;
-                } else {
-                    let pw = read_password("New store password: ")?;
-                    store.initialize_with_password(pw.as_bytes())?;
+            // Review item 5: hold folder lock across read -> unlock/reload -> mutate -> write
+            // so concurrent standalone `recsecret set` commands never clobber each other.
+            let summary = store.with_dir_lock(|s| {
+                s.reload_if_changed()?;
+                if !s.is_unlocked() {
+                    if s.has_disk_store() {
+                        unlock_store_for_cli(s, account_lock, stdin_was_pipe)?;
+                    } else if account_lock {
+                        s.initialize_with_account()?;
+                    } else {
+                        let pw = if stdin_was_pipe {
+                            read_password_tty("New store password: ")?
+                        } else {
+                            read_password("New store password: ")?
+                        };
+                        s.initialize_with_password(pw.as_bytes())?;
+                    }
                 }
-            }
-            let summary = store.set_item(
-                &collection,
-                &label,
-                &item_type,
-                &content_type,
-                attrs,
-                secret.as_slice(),
-                replace,
-            )?;
-            if account_lock && !store.has_account_lock() {
-                store.enable_account_lock()?;
-            }
+                let sum = s.set_item(
+                    &collection,
+                    &label,
+                    &item_type,
+                    &content_type,
+                    attrs,
+                    secret.as_slice(),
+                    replace,
+                )?;
+                if account_lock && !s.has_account_lock() {
+                    s.enable_account_lock()?;
+                }
+                Ok(sum)
+            })?;
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&summary)?);
             } else {
@@ -254,8 +298,11 @@ pub fn run(cli: Cli) -> Result<()> {
         }
         Command::Remove { name, attrs } => {
             let attrs = parse_attrs(&attrs)?;
-            unlock_store_for_cli(&mut store, false)?;
-            let removed = store.remove_item(&name, &attrs)?;
+            let removed = store.with_dir_lock(|s| {
+                s.reload_if_changed()?;
+                unlock_store_for_cli(s, false, false)?;
+                s.remove_item(&name, &attrs)
+            })?;
             if cli.json {
                 println!("{}", json!({ "removed": removed }));
             } else {
@@ -312,28 +359,33 @@ pub fn run(cli: Cli) -> Result<()> {
                     let key = crate::format::try_unlock_password(&parsed.header, pw.as_bytes())?
                         .context("wrong password for import file")?;
                     let imported = crate::format::decrypt_payload(&parsed, &key)?;
-                    if !store.is_unlocked() {
-                        if store.dir().is_some_and(|d| d.join("store").exists()) {
-                            unlock_store_for_cli(&mut store, false)?;
-                        } else {
-                            store.initialize_with_password(pw.as_bytes())?;
+                    let count = store.with_dir_lock(|s| {
+                        s.reload_if_changed()?;
+                        if s.is_lost() {
+                            let _ = s.archive_lost_files()?;
+                            s.initialize_with_password(pw.as_bytes())?;
+                        } else if !s.has_disk_store() {
+                            s.initialize_with_password(pw.as_bytes())?;
+                        } else if !s.is_unlocked() {
+                            unlock_store_for_cli(s, false, false)?;
                         }
-                    }
-                    let mut count = 0usize;
-                    for col in &imported.collections {
-                        for it in &col.items {
-                            store.set_item(
-                                &col.id,
-                                &it.label,
-                                &it.item_type,
-                                &it.content_type,
-                                it.attributes.clone(),
-                                &it.secret,
-                                true,
-                            )?;
-                            count += 1;
+                        let mut n = 0usize;
+                        for col in &imported.collections {
+                            for it in &col.items {
+                                s.set_item(
+                                    &col.id,
+                                    &it.label,
+                                    &it.item_type,
+                                    &it.content_type,
+                                    it.attributes.clone(),
+                                    &it.secret,
+                                    true,
+                                )?;
+                                n += 1;
+                            }
                         }
-                    }
+                        Ok(n)
+                    })?;
                     if cli.json {
                         println!("{}", json!({ "imported": count, "format": "recsecret" }));
                     } else {
@@ -360,26 +412,314 @@ pub fn run(cli: Cli) -> Result<()> {
                 }
             }
         }
+        Command::Serve { .. } => unreachable!(),
     }
     Ok(())
 }
 
-fn unlock_store_for_cli(store: &mut Store, prefer_account: bool) -> Result<()> {
+fn try_cli_via_daemon(cli: &Cli) -> Result<Option<()>> {
+    match &cli.command {
+        Command::Status => {
+            let Some(res) = try_send(&ControlRequest::Status) else { return Ok(None) };
+            let resp = res?;
+            if !resp.ok {
+                bail!("{}", resp.error.unwrap_or_else(|| "daemon error".into()));
+            }
+            let data = resp.data.unwrap_or_default();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                let st = data.get("store_state").and_then(|v| v.as_str()).unwrap_or("unknown");
+                let sc = data.get("store_code").and_then(|v| v.as_str()).unwrap_or("?");
+                let qt = data.get("question_state").and_then(|v| v.as_str()).unwrap_or("unknown");
+                let qc = data.get("question_code").and_then(|v| v.as_str()).unwrap_or("?");
+                println!("store: {st} ({sc})");
+                println!("question: {qt} ({qc})");
+                if let Some(p) = data.get("person_text").and_then(|v| v.as_str()) {
+                    println!("{p}");
+                }
+            }
+            Ok(Some(()))
+        }
+        Command::List { collection, attrs } => {
+            let req = ControlRequest::List {
+                collection: collection.clone(),
+                attrs: parse_attrs(attrs)?,
+            };
+            let Some(res) = try_send(&req) else { return Ok(None) };
+            let resp = res?;
+            if !resp.ok {
+                bail!("{}", resp.error.unwrap_or_else(|| "daemon error".into()));
+            }
+            let data = resp.data.unwrap_or_else(|| json!([]));
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else if let Some(arr) = data.as_array() {
+                if arr.is_empty() {
+                    println!("no items");
+                } else {
+                    for it in arr {
+                        println!(
+                            "{}  [{}]  {} ({} bytes)",
+                            it.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                            it.get("collection").and_then(|v| v.as_str()).unwrap_or(""),
+                            it.get("label").and_then(|v| v.as_str()).unwrap_or(""),
+                            it.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                        );
+                    }
+                }
+            }
+            Ok(Some(()))
+        }
+        Command::Get { name, attrs, show } => {
+            let req = ControlRequest::Get {
+                name: name.clone(),
+                attrs: parse_attrs(attrs)?,
+            };
+            let Some(res) = try_send(&req) else { return Ok(None) };
+            let resp = res?;
+            if !resp.ok {
+                bail!("{}", resp.error.unwrap_or_else(|| "daemon error".into()));
+            }
+            let data = resp.data.unwrap_or_default();
+            let summary = data.get("item").cloned().unwrap_or_default();
+            let b64 = Zeroizing::new(data.get("secret_b64").and_then(|v| v.as_str()).unwrap_or("").to_string());
+            let secret = Zeroizing::new(base64::engine::general_purpose::STANDARD.decode(b64.as_str())?);
+            let is_tty = io::stdout().is_terminal();
+            if cli.json {
+                if *show || !is_tty {
+                    let is_utf8 = std::str::from_utf8(&secret).is_ok();
+                    let s = std::str::from_utf8(&secret)
+                        .map(|t| json!(t))
+                        .unwrap_or_else(|_| json!(b64.as_str()));
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "item": summary,
+                            "secret": s,
+                            "base64": !is_utf8,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&json!({
+                            "item": summary,
+                            "secret_hidden": true,
+                            "note": "pipe stdout or pass --show to print the secret",
+                        }))?
+                    );
+                }
+            } else if *show || !is_tty {
+                let mut stdout = io::stdout().lock();
+                stdout.write_all(&secret)?;
+                if is_tty && !secret.ends_with(b"\n") {
+                    stdout.write_all(b"\n")?;
+                }
+                stdout.flush()?;
+            } else {
+                println!(
+                    "{}  [{}]  {} ({} bytes)",
+                    summary.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                    summary.get("collection").and_then(|v| v.as_str()).unwrap_or(""),
+                    summary.get("label").and_then(|v| v.as_str()).unwrap_or(""),
+                    summary.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                );
+                println!("secret hidden on terminal; pipe stdout or pass --show");
+            }
+            Ok(Some(()))
+        }
+        Command::Set {
+            label,
+            collection,
+            attrs,
+            item_type,
+            content_type,
+            replace,
+            account_lock,
+        } => {
+            let Some(status_res) = try_send(&ControlRequest::Status) else {
+                return Ok(None);
+            };
+            let st_resp = status_res?;
+            let is_none_yet = st_resp
+                .data
+                .as_ref()
+                .and_then(|d| d.get("store_state"))
+                .and_then(|v| v.as_str())
+                == Some("none_yet");
+            let stdin_was_pipe = !io::stdin().is_terminal();
+            let secret = read_secret_bytes("Secret: ", MAX_SECRET_BYTES)?;
+            // Review item 14: when running daemon is in K0 none_yet, prompt for new password
+            // from /dev/tty so the daemon initializes the store instead of failing "store is locked".
+            let new_store_password = if is_none_yet && !*account_lock {
+                let pw = if stdin_was_pipe {
+                    read_password_tty("New store password: ")?
+                } else {
+                    read_password("New store password: ")?
+                };
+                Some(pw.to_string())
+            } else {
+                None
+            };
+            let b64 = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(secret.as_slice()));
+            let req = ControlRequest::Set {
+                collection: collection.clone(),
+                label: label.clone(),
+                item_type: item_type.clone(),
+                content_type: content_type.clone(),
+                attrs: parse_attrs(attrs)?,
+                secret_b64: b64.to_string(),
+                replace: *replace,
+                account_lock: *account_lock,
+                new_store_password,
+            };
+            let resp = try_send(&req).context("control socket disappeared")??;
+            if !resp.ok {
+                bail!("{}", resp.error.unwrap_or_else(|| "daemon error".into()));
+            }
+            let data = resp.data.unwrap_or_default();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!(
+                    "saved {} ({})",
+                    data.get("label").and_then(|v| v.as_str()).unwrap_or(""),
+                    data.get("id").and_then(|v| v.as_str()).unwrap_or(""),
+                );
+            }
+            Ok(Some(()))
+        }
+        Command::Remove { name, attrs } => {
+            let req = ControlRequest::Remove {
+                name: name.clone(),
+                attrs: parse_attrs(attrs)?,
+            };
+            let Some(res) = try_send(&req) else { return Ok(None) };
+            let resp = res?;
+            if !resp.ok {
+                bail!("{}", resp.error.unwrap_or_else(|| "daemon error".into()));
+            }
+            let data = resp.data.unwrap_or_default();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!("removed {} item(s)", data.get("removed").and_then(|v| v.as_u64()).unwrap_or(0));
+            }
+            Ok(Some(()))
+        }
+        Command::Unlock { account } => {
+            let Some(status_res) = try_send(&ControlRequest::Status) else {
+                return Ok(None);
+            };
+            let _ = status_res?;
+            let pw = if *account {
+                None
+            } else {
+                Some(read_password("Password: ")?.to_string())
+            };
+            let req = ControlRequest::Unlock {
+                account: *account,
+                password: pw,
+            };
+            let resp = try_send(&req).context("control socket disappeared")??;
+            if !resp.ok {
+                bail!("{}", resp.error.unwrap_or_else(|| "daemon error".into()));
+            }
+            let data = resp.data.unwrap_or_default();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!(
+                    "unlocked ({} item(s))",
+                    data.get("item_count").and_then(|v| v.as_u64()).unwrap_or(0)
+                );
+            }
+            Ok(Some(()))
+        }
+        Command::Lock => {
+            let Some(res) = try_send(&ControlRequest::Lock) else { return Ok(None) };
+            let resp = res?;
+            if !resp.ok {
+                bail!("{}", resp.error.unwrap_or_else(|| "daemon error".into()));
+            }
+            if cli.json {
+                println!("{}", json!({ "locked": true }));
+            } else {
+                println!("locked");
+            }
+            Ok(Some(()))
+        }
+        Command::Import { file, format } => {
+            // Review item 5: route `import` through the running daemon so it never bypasses serve.
+            let Some(status_res) = try_send(&ControlRequest::Status) else {
+                return Ok(None);
+            };
+            let _ = status_res?;
+            let abs = std::fs::canonicalize(file)
+                .with_context(|| format!("resolving '{}'", file.display()))?;
+            let pw = read_password("Import file password: ")?.to_string();
+            let req = ControlRequest::Import {
+                file: abs.display().to_string(),
+                format: format.clone(),
+                password: Some(pw),
+            };
+            let resp = try_send(&req).context("control socket disappeared")??;
+            if !resp.ok {
+                bail!("{}", resp.error.unwrap_or_else(|| "daemon error".into()));
+            }
+            let data = resp.data.unwrap_or_default();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!(
+                    "imported {} item(s)",
+                    data.get("imported").and_then(|v| v.as_u64()).unwrap_or(0)
+                );
+            }
+            Ok(Some(()))
+        }
+        Command::StartNew => {
+            let Some(status_res) = try_send(&ControlRequest::Status) else {
+                return Ok(None);
+            };
+            let _ = status_res?;
+            let pw = read_password("New store password: ")?.to_string();
+            let resp = try_send(&ControlRequest::StartNew { password: pw })
+                .context("control socket disappeared")??;
+            if !resp.ok {
+                bail!("{}", resp.error.unwrap_or_else(|| "daemon error".into()));
+            }
+            let data = resp.data.unwrap_or_default();
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+            } else {
+                println!("started new store");
+            }
+            Ok(Some(()))
+        }
+        Command::Serve { .. } => Ok(None),
+    }
+}
+
+fn unlock_store_for_cli(store: &mut Store, prefer_account: bool, force_tty: bool) -> Result<()> {
     if store.is_unlocked() {
         return Ok(());
     }
-    if store.state() == crate::states::StoreState::Newer {
-        bail!("{}", store.state().person_text());
-    }
-    if store.state() == crate::states::StoreState::NoneYet {
-        bail!("{}", store.state().person_text());
+    let st = store.state();
+    if st == StoreState::Newer || st == StoreState::NoneYet {
+        bail!("{}", st.person_text());
     }
     if prefer_account || store.has_account_lock() {
         if store.unlock_with_account()? {
             return Ok(());
         }
     }
-    let pw = read_password("Password: ")?;
+    let pw = if force_tty {
+        read_password_tty("Password: ")?
+    } else {
+        read_password("Password: ")?
+    };
     if !store.unlock_with_password(pw.as_bytes())? {
         bail!("wrong password");
     }

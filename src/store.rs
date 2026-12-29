@@ -63,6 +63,10 @@ struct DirLock {
     _file: File,
 }
 
+impl Drop for DirLock {
+    fn drop(&mut self) {}
+}
+
 impl DirLock {
     fn acquire(dir: &Path) -> Result<Self> {
         ensure_private_dir(dir)?;
@@ -171,6 +175,7 @@ pub struct Store {
     login_password_mismatch: bool,
     broken_file: Option<String>,
     ephemeral_notices: Vec<String>,
+    dir_locked: bool,
 }
 
 impl Store {
@@ -189,6 +194,7 @@ impl Store {
             login_password_mismatch: false,
             broken_file: None,
             ephemeral_notices: Vec::new(),
+            dir_locked: false,
         }
     }
 
@@ -209,6 +215,7 @@ impl Store {
             login_password_mismatch: false,
             broken_file: None,
             ephemeral_notices: Vec::new(),
+            dir_locked: false,
         };
         store.refresh_from_disk()?;
         Ok(store)
@@ -326,10 +333,11 @@ impl Store {
             }
         }
 
-        // Neither could be parsed: keep both files untouched (K5 lost).
+        // Neither could be parsed: keep both files untouched (K5 lost) and serve empty memory store.
         let _ = primary_err;
         self.both_unreadable = true;
         self.header = None;
+        self.master_key = Some(MasterKey::random());
         self.payload = Some(StorePayload::default());
         Ok(())
     }
@@ -360,6 +368,9 @@ impl Store {
 
     /// Initializes a brand-new store file with a password lock (K0 -> K1).
     pub fn initialize_with_password(&mut self, password: &[u8]) -> Result<()> {
+        if password.is_empty() {
+            bail!("password cannot be empty");
+        }
         if self.newer_version {
             bail!("store was written by a newer version of recsecret; refusing to overwrite");
         }
@@ -372,7 +383,7 @@ impl Store {
             pending_notices: std::mem::take(&mut self.ephemeral_notices),
         };
         let payload = StorePayload::default();
-        self.save_inner(&header, &master, &payload)?;
+        self.save_inner(&header, &master, &payload, None)?;
         self.header = Some(header);
         self.master_key = Some(master);
         self.payload = Some(payload);
@@ -382,7 +393,7 @@ impl Store {
         Ok(())
     }
 
-    /// Initializes a brand-new store file with an account lock (for autologin).
+    /// Initializes a brand-new store file with an account lock (for autologin ONLY).
     pub fn initialize_with_account(&mut self) -> Result<()> {
         let Some(dir) = self.dir.clone() else {
             return Ok(());
@@ -400,7 +411,7 @@ impl Store {
             pending_notices: std::mem::take(&mut self.ephemeral_notices),
         };
         let payload = StorePayload::default();
-        self.save_inner(&header, &master, &payload)?;
+        self.save_inner(&header, &master, &payload, None)?;
         self.header = Some(header);
         self.master_key = Some(master);
         self.payload = Some(payload);
@@ -410,10 +421,13 @@ impl Store {
         Ok(())
     }
 
-    /// Unlocks an existing store using a password. Returns `Ok(true)` if unlocked,
-    /// `Ok(false)` if wrong password. Also handles AEAD failure on `store` falling back
-    /// to `store.old` (K4 damaged) or marking K5 lost when both fail.
+    /// Unlocks an existing store using a password. Tries `store.old` before giving up
+    /// (both for corrupt envelopes AND damaged lock entries). Returns `Ok(true)` if
+    /// unlocked, `Ok(false)` if wrong password.
     pub fn unlock_with_password(&mut self, password: &[u8]) -> Result<bool> {
+        if password.is_empty() {
+            return Ok(false);
+        }
         let Some(dir) = self.dir.clone() else {
             return Ok(true);
         };
@@ -427,27 +441,32 @@ impl Store {
         }
 
         // Attempt primary store.
+        let mut primary_parsed_ok = false;
         let mut primary_wrong_pw = false;
         if store_path.exists() {
             if let Ok(bytes) = read_file_bounded(&store_path) {
                 match parse_envelope(&bytes) {
-                    Ok(parsed) => match try_unlock_password(&parsed.header, password)? {
-                        Some(master) => match decrypt_payload(&parsed, &master) {
-                            Ok(payload) => {
-                                self.header = Some(parsed.header);
-                                self.master_key = Some(master);
-                                self.payload = Some(payload);
-                                self.login_password_mismatch = false;
-                                return Ok(true);
+                    Ok(parsed) => {
+                        primary_parsed_ok = true;
+                        match try_unlock_password(&parsed.header, password)? {
+                            Some(master) => match decrypt_payload(&parsed, &master) {
+                                Ok(payload) => {
+                                    self.header = Some(parsed.header);
+                                    self.master_key = Some(master);
+                                    self.payload = Some(payload);
+                                    self.login_password_mismatch = false;
+                                    return Ok(true);
+                                }
+                                Err(_) => {
+                                    // Password unwrapped key, but payload/header AAD failed -> damaged!
+                                    primary_parsed_ok = false;
+                                }
+                            },
+                            None => {
+                                primary_wrong_pw = true;
                             }
-                            Err(_) => {
-                                // Password unwrapped key, but payload/header AAD failed -> damaged!
-                            }
-                        },
-                        None => {
-                            primary_wrong_pw = true;
                         }
-                    },
+                    }
                     Err(ParseError::NewerVersion(_)) => {
                         self.newer_version = true;
                         bail!("store was written by a newer version of recsecret");
@@ -457,40 +476,37 @@ impl Store {
             }
         }
 
-        // If primary header parsed cleanly and simply rejected the password, do NOT
-        // treat it as damaged unless the caller couldn't parse it.
-        if primary_wrong_pw {
-            return Ok(false);
-        }
-
-        // Primary failed integrity check: try `store.old`.
+        // Always try `store.old` before concluding wrong password or lost (handles
+        // damaged lock entries in primary `store` as well as truncated files).
         if old_path.exists() {
             if let Ok(old_bytes) = read_file_bounded(&old_path) {
                 if let Ok(parsed) = parse_envelope(&old_bytes) {
-                    match try_unlock_password(&parsed.header, password)? {
-                        Some(master) => match decrypt_payload(&parsed, &master) {
-                            Ok(payload) => {
-                                self.recover_from_old(&dir, &store_path, &old_bytes)?;
-                                self.header = Some(parsed.header);
-                                self.master_key = Some(master);
-                                self.payload = Some(payload);
-                                self.login_password_mismatch = false;
-                                return Ok(true);
-                            }
-                            Err(_) => {}
-                        },
-                        None => return Ok(false),
+                    if let Ok(Some(master)) = try_unlock_password(&parsed.header, password) {
+                        if let Ok(payload) = decrypt_payload(&parsed, &master) {
+                            self.recover_from_old(&dir, &store_path, &old_bytes)?;
+                            self.header = Some(parsed.header);
+                            self.master_key = Some(master);
+                            self.payload = Some(payload);
+                            self.login_password_mismatch = false;
+                            return Ok(true);
+                        }
                     }
                 }
             }
         }
 
+        if primary_wrong_pw && primary_parsed_ok {
+            return Ok(false);
+        }
+
         self.both_unreadable = true;
+        self.master_key = Some(MasterKey::random());
         self.payload = Some(StorePayload::default());
         bail!("neither store nor store.old could be decrypted");
     }
 
-    /// Unlocks an existing store using the per-account autologin key file.
+    /// Unlocks an existing store using the per-account autologin key file, with
+    /// `store.old` fallback and K4 recovery if primary `store` is damaged.
     pub fn unlock_with_account(&mut self) -> Result<bool> {
         let Some(dir) = self.dir.clone() else {
             return Ok(true);
@@ -502,53 +518,109 @@ impl Store {
             return Ok(false);
         };
         let store_path = dir.join("store");
-        if !store_path.exists() {
-            return Ok(false);
-        }
-        let bytes = read_file_bounded(&store_path)?;
-        let parsed = match parse_envelope(&bytes) {
-            Ok(p) => p,
-            Err(ParseError::NewerVersion(_)) => {
-                self.newer_version = true;
-                bail!("store was written by a newer version of recsecret");
+        let old_path = dir.join("store.old");
+        if store_path.exists() {
+            if let Ok(bytes) = read_file_bounded(&store_path) {
+                match parse_envelope(&bytes) {
+                    Ok(parsed) => {
+                        if let Some(master) = try_unlock_account(&parsed.header, &acct_key) {
+                            if let Ok(payload) = decrypt_payload(&parsed, &master) {
+                                self.header = Some(parsed.header);
+                                self.master_key = Some(master);
+                                self.payload = Some(payload);
+                                self.login_password_mismatch = false;
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    Err(ParseError::NewerVersion(_)) => {
+                        self.newer_version = true;
+                        bail!("store was written by a newer version of recsecret");
+                    }
+                    Err(ParseError::Invalid(_)) => {}
+                }
             }
-            Err(ParseError::Invalid(e)) => bail!("{e}"),
-        };
-        let Some(master) = try_unlock_account(&parsed.header, &acct_key) else {
-            return Ok(false);
-        };
-        let payload = decrypt_payload(&parsed, &master)?;
-        self.header = Some(parsed.header);
-        self.master_key = Some(master);
-        self.payload = Some(payload);
+        }
+        if old_path.exists() {
+            if let Ok(old_bytes) = read_file_bounded(&old_path) {
+                if let Ok(parsed) = parse_envelope(&old_bytes) {
+                    if let Some(master) = try_unlock_account(&parsed.header, &acct_key) {
+                        if let Ok(payload) = decrypt_payload(&parsed, &master) {
+                            self.recover_from_old(&dir, &store_path, &old_bytes)?;
+                            self.header = Some(parsed.header);
+                            self.master_key = Some(master);
+                            self.payload = Some(payload);
+                            self.login_password_mismatch = false;
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// True if a store file exists on disk (even if damaged or locked).
+    pub fn has_disk_store(&self) -> bool {
+        self.dir.as_ref().is_some_and(|d| d.join("store").exists() || d.join("store.old").exists())
+    }
+
+    /// Adds a password lock when the store is already open (used when a login password
+    /// arrives after an earlier autologin created an account-only store).
+    pub fn ensure_password_lock(&mut self, password: &[u8]) -> Result<()> {
+        if password.is_empty() {
+            bail!("password cannot be empty");
+        }
+        if self.has_password_lock() || self.dir.is_none() {
+            return Ok(());
+        }
+        let master = self.master_key.clone().context("store is locked")?;
+        let mut header = self.header.clone().context("no store header")?;
+        let payload = self.payload.clone().context("store payload unavailable")?;
+        let expected = header.counter;
+        let new_lock = wrap_password_lock(format!("pw-{}", header.counter + 1), &master, password)?;
+        header.locks.push(new_lock);
+        header.counter = header.counter.saturating_add(1);
+        self.save_inner(&header, &master, &payload, Some(expected))?;
+        self.header = Some(header);
         self.login_password_mismatch = false;
-        Ok(true)
+        Ok(())
     }
 
     /// Locks the store and wipes the master key and decrypted payload from memory.
     pub fn lock(&mut self) {
-        if self.dir.is_some() {
+        if self.dir.is_some() && !self.both_unreadable {
             self.master_key = None;
             self.payload = None;
         }
     }
 
-    /// Adds or replaces the `password` lock without re-encrypting secrets with a new master key.
-    /// (The payload AAD binds the header, so the payload ciphertext is re-sealed with the same master key.)
+    /// Replaces the `password` lock without re-encrypting secrets with a new master key.
+    /// ALWAYS verifies `old_password` against the store's lock even if already open, so
+    /// another process of the same account cannot overwrite the login password lock blindly.
     pub fn change_password(&mut self, old_password: &[u8], new_password: &[u8]) -> Result<bool> {
+        if old_password.is_empty() || new_password.is_empty() {
+            bail!("password cannot be empty");
+        }
         if !self.is_unlocked() {
             if !self.unlock_with_password(old_password)? {
+                return Ok(false);
+            }
+        } else if let Some(ref header) = self.header {
+            // Always verify old password even when unlocked (review item 20).
+            if try_unlock_password(header, old_password)?.is_none() {
                 return Ok(false);
             }
         }
         let master = self.master_key.clone().context("store is locked")?;
         let mut header = self.header.clone().context("no store header")?;
         let payload = self.payload.clone().context("store payload unavailable")?;
+        let expected = header.counter;
         let new_lock = wrap_password_lock(format!("pw-{}", header.counter + 1), &master, new_password)?;
         header.locks.retain(|l| !matches!(l.kind, LockKind::Password { .. }));
         header.locks.push(new_lock);
         header.counter = header.counter.saturating_add(1);
-        self.save_inner(&header, &master, &payload)?;
+        self.save_inner(&header, &master, &payload, Some(expected))?;
         self.header = Some(header);
         self.login_password_mismatch = false;
         Ok(true)
@@ -562,18 +634,22 @@ impl Store {
         let master = self.master_key.clone().context("store is locked")?;
         let mut header = self.header.clone().context("no store header")?;
         let payload = self.payload.clone().context("store payload unavailable")?;
+        let expected = header.counter;
         let acct_key = ensure_account_key(&dir)?;
         let lock = wrap_account_lock("acct-1".to_string(), "default".to_string(), &master, &acct_key)?;
         header.locks.retain(|l| !matches!(l.kind, LockKind::Account { .. }));
         header.locks.push(lock);
         header.counter = header.counter.saturating_add(1);
-        self.save_inner(&header, &master, &payload)?;
+        self.save_inner(&header, &master, &payload, Some(expected))?;
         self.header = Some(header);
         Ok(())
     }
 
     /// Archives existing unreadable or K3 store files aside (never deletes) and creates a new store.
     pub fn start_new(&mut self, password: &[u8]) -> Result<Vec<String>> {
+        if password.is_empty() {
+            bail!("password cannot be empty");
+        }
         let mut archived = Vec::new();
         if let Some(dir) = self.dir.clone() {
             if self.newer_version {
@@ -812,11 +888,12 @@ impl Store {
         };
         payload.collections[col_idx].modified = now;
 
-        if self.dir.is_some() {
+        if self.dir.is_some() && !self.both_unreadable {
             let master = self.master_key.clone().context("store is locked")?;
             let mut header = self.header.clone().context("no store header")?;
+            let expected = header.counter;
             header.counter = header.counter.saturating_add(1);
-            self.save_inner(&header, &master, &payload)?;
+            self.save_inner(&header, &master, &payload, Some(expected))?;
             self.header = Some(header);
         }
         self.payload = Some(payload);
@@ -850,11 +927,12 @@ impl Store {
             }
         }
         if removed > 0 {
-            if self.dir.is_some() {
+            if self.dir.is_some() && !self.both_unreadable {
                 let master = self.master_key.clone().context("store is locked")?;
                 let mut header = self.header.clone().context("no store header")?;
+                let expected = header.counter;
                 header.counter = header.counter.saturating_add(1);
-                self.save_inner(&header, &master, &payload)?;
+                self.save_inner(&header, &master, &payload, Some(expected))?;
                 self.header = Some(header);
             }
             self.payload = Some(payload);
@@ -872,11 +950,12 @@ impl Store {
         }
         let mut payload = self.payload.clone().context("store is locked")?;
         let result = f(&mut payload)?;
-        if self.dir.is_some() {
+        if self.dir.is_some() && !self.both_unreadable {
             let master = self.master_key.clone().context("store is locked")?;
             let mut header = self.header.clone().context("no store header")?;
+            let expected = header.counter;
             header.counter = header.counter.saturating_add(1);
-            self.save_inner(&header, &master, &payload)?;
+            self.save_inner(&header, &master, &payload, Some(expected))?;
             self.header = Some(header);
         }
         self.payload = Some(payload);
@@ -887,17 +966,98 @@ impl Store {
         self.payload.as_ref()
     }
 
+    /// Acquires the folder flock across a read-modify-write cycle for standalone CLI callers
+    /// (prevents concurrent `recsecret set` commands from overwriting each other).
+    pub fn lock_dir(&self) -> Result<Option<impl Drop>> {
+        let Some(ref dir) = self.dir else {
+            return Ok(None);
+        };
+        Ok(Some(DirLock::acquire(dir)?))
+    }
+
+    /// Checks whether the store file on disk was updated by another process (counter mismatch)
+    /// and re-reads + re-decrypts if we have the master key.
+    pub fn reload_if_changed(&mut self) -> Result<()> {
+        if self.both_unreadable {
+            return Ok(());
+        }
+        let Some(ref dir) = self.dir else {
+            return Ok(());
+        };
+        let store_path = dir.join("store");
+        if !store_path.exists() {
+            return Ok(());
+        }
+        let bytes = read_file_bounded(&store_path)?;
+        let parsed = match parse_envelope(&bytes) {
+            Ok(p) => p,
+            Err(ParseError::NewerVersion(_)) => {
+                self.newer_version = true;
+                bail!("store was written by a newer version of recsecret");
+            }
+            Err(ParseError::Invalid(e)) => bail!("{e}"),
+        };
+        let cur_counter = self.header.as_ref().map(|h| h.counter);
+        if cur_counter != Some(parsed.header.counter) {
+            if let Some(ref master) = self.master_key {
+                let payload = decrypt_payload(&parsed, master)?;
+                self.header = Some(parsed.header);
+                self.payload = Some(payload);
+            } else {
+                self.header = Some(parsed.header);
+            }
+        }
+        Ok(())
+    }
+
+    /// Holds `dir/.lock` when a caller wraps read-modify-write; prevents nested flock deadlock.
+    pub fn with_dir_lock<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        let _guard = self.lock_dir()?;
+        self.dir_locked = true;
+        let res = f(self);
+        self.dir_locked = false;
+        res
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.both_unreadable
+    }
+
+    /// Archives broken `store` / `store.old` files aside (never deletes) so `import`
+    /// can recover from K5 (`lost`) cleanly.
+    pub fn archive_lost_files(&mut self) -> Result<Vec<String>> {
+        let mut archived = Vec::new();
+        if let Some(dir) = self.dir.clone() {
+            let ts = unix_now();
+            for name in ["store", "store.old"] {
+                let p = dir.join(name);
+                if p.exists() {
+                    let target = format!("{name}.lost.{ts}");
+                    fs::rename(&p, dir.join(&target))
+                        .with_context(|| format!("archiving '{name}' to '{target}'"))?;
+                    archived.push(target);
+                }
+            }
+            fsync_dir(&dir);
+        }
+        self.both_unreadable = false;
+        self.recovered_from_old = false;
+        self.header = None;
+        Ok(archived)
+    }
+
     fn save_inner(
         &mut self,
         header: &FileHeader,
         master_key: &MasterKey,
         payload: &StorePayload,
+        expected_counter: Option<u64>,
     ) -> Result<()> {
         let Some(dir) = self.dir.clone() else {
             return Ok(());
         };
         let encoded = encode_store(header, master_key, payload)?;
-        let res = write_atomic_with_backup(&dir, &encoded);
+        let res = write_atomic_with_backup(&dir, &encoded, expected_counter, !self.dir_locked);
         match res {
             Ok(()) => {
                 self.save_failed = false;
@@ -945,20 +1105,32 @@ fn write_atomic_no_backup(dir: &Path, target: &Path, bytes: &[u8]) -> Result<()>
 }
 
 /// Crash-safe atomic write with backup:
-/// 1. flock(dir/.lock)
-/// 2. Refuse if existing `store` has a newer format version (K6).
-/// 3. Write new bytes to `.store.tmp.<pid>`, fsync.
-/// 4. If existing `store` exists and is readable, copy it to `.store.old.tmp.<pid>`, fsync, rename to `store.old`, fsync dir.
-/// 5. Rename `.store.tmp.<pid>` over `store`, fsync dir.
-fn write_atomic_with_backup(dir: &Path, bytes: &[u8]) -> Result<()> {
-    let _lock = DirLock::acquire(dir)?;
+/// 1. Check disk version (refuse K6 newer) and expected counter (prevent clobber).
+/// 2. Write new bytes to `.store.tmp.<pid>`, fsync.
+/// 3. If existing `store` exists, copy to `.store.old.tmp.<pid>`, fsync, rename to `store.old`, fsync dir.
+/// 4. Rename `.store.tmp.<pid>` over `store`, fsync dir.
+fn write_atomic_with_backup(dir: &Path, bytes: &[u8], expected_counter: Option<u64>, acquire_lock: bool) -> Result<()> {
+    let _lock = if acquire_lock { Some(DirLock::acquire(dir)?) } else { None };
     let store_path = dir.join("store");
     let old_path = dir.join("store.old");
 
     if store_path.exists() {
         if let Ok(existing) = read_file_bounded(&store_path) {
-            if let Err(ParseError::NewerVersion(v)) = parse_envelope(&existing) {
-                bail!("store file uses newer format version {v}; refusing to overwrite");
+            match parse_envelope(&existing) {
+                Err(ParseError::NewerVersion(v)) => {
+                    bail!("store file uses newer format version {v}; refusing to overwrite");
+                }
+                Ok(parsed) => {
+                    if let Some(exp) = expected_counter {
+                        if parsed.header.counter != exp {
+                            bail!(
+                                "store changed concurrently (expected counter {exp}, found {}); retry",
+                                parsed.header.counter
+                            );
+                        }
+                    }
+                }
+                Err(ParseError::Invalid(_)) => {}
             }
         }
     }

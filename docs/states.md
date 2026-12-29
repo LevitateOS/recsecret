@@ -37,6 +37,21 @@ K4 must be reported once so the person knows the last change may be missing. Aft
 is reported, subsequent status calls show the current operational state (`open` or
 `locked`).
 
+### Searching while locked
+
+Attributes are encrypted on disk, so while the store is locked (`K2`, `K3`, or a locked
+`K4`/`K7`) `SearchItems` cannot know in advance which items match. To keep clients like
+`secret-tool search --unlock` and `git-credential-libsecret` working, `SearchItems`
+returns a temporary locked placeholder item inside the `locked` list. When the caller
+passes that placeholder to `Unlock` and answers the single password prompt, `recsecret`
+evaluates the caller's original search attributes against the unlocked store and returns
+the real matching item paths in the prompt's `Completed` signal. Placeholder items are
+removed when unlocked or when the caller leaves the bus.
+
+Locked and Unlock checks always follow whether the master key is currently in memory (not
+the state word alone), so a locked `K4` or `K7` store still reports `Locked = true` and
+still asks for the password when needed.
+
 ## The question
 
 | | State | When | For a person | For an agent | What may follow |
