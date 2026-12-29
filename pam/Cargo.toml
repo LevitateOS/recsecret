@@ -1,0 +1,18 @@
+[package]
+name = "pam_recsecret"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "PAM module for recsecret (placeholder until step 3)"
+repository = "https://github.com/LevitateOS/recsecret"
+
+[lib]
+name = "pam_recsecret"
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+libc = { workspace = true }
+zeroize = { version = "1", features = ["derive"] }
