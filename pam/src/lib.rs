@@ -252,7 +252,12 @@ fn send_as_user(
                 .stderr(Stdio::null());
             if let Some(addr) = dbus_addr {
                 cmd.env("DBUS_SESSION_BUS_ADDRESS", addr);
+            } else {
+                cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
             }
+            cmd.env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env_remove("XDG_CACHE_HOME");
             // Start in a new session so it survives login worker exit.
             let _ = unsafe {
                 use std::os::unix::process::CommandExt;
@@ -321,19 +326,18 @@ fn drop_privileges(user: &UserInfo) -> libc::c_int {
 }
 
 fn runtime_and_bus(pamh: *mut PamHandle, user: &UserInfo) -> (String, Option<String>) {
+    // Never inherit XDG_RUNTIME_DIR or DBUS_SESSION_BUS_ADDRESS from the caller
+    // (which is typically root or another session); read PAM env or derive from user.uid.
     let rdir = pam_env_value(pamh, b"XDG_RUNTIME_DIR\0")
-        .or_else(|| std::env::var("XDG_RUNTIME_DIR").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| format!("/run/user/{}", user.uid));
-    let dbus = pam_env_value(pamh, b"DBUS_SESSION_BUS_ADDRESS\0")
-        .or_else(|| std::env::var("DBUS_SESSION_BUS_ADDRESS").ok().filter(|s| !s.is_empty()))
-        .or_else(|| {
-            let p = format!("{rdir}/bus");
-            if std::path::Path::new(&p).exists() {
-                Some(format!("unix:path={p}"))
-            } else {
-                None
-            }
-        });
+    let dbus = pam_env_value(pamh, b"DBUS_SESSION_BUS_ADDRESS\0").or_else(|| {
+        let p = format!("{rdir}/bus");
+        if std::path::Path::new(&p).exists() {
+            Some(format!("unix:path={p}"))
+        } else {
+            None
+        }
+    });
     (rdir, dbus)
 }
 

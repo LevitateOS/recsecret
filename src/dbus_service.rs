@@ -1852,9 +1852,32 @@ pub async fn sync_disk_objects(state: &Arc<DaemonState>, conn: &Connection) {
     }
 }
 
+fn has_session_bus_endpoint() -> bool {
+    if let Ok(addr) = std::env::var("DBUS_SESSION_BUS_ADDRESS") {
+        if !addr.is_empty() {
+            return true;
+        }
+    }
+    let rdir = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("/run/user/{}", unsafe { libc::geteuid() }));
+    std::path::Path::new(&rdir).join("bus").exists()
+}
+
 /// Starts the Secret Service on the session D-Bus without replacing an existing owner
 /// (review item 6) and waits asynchronously for shutdown or sync wakeups (review item 1).
+/// On a headless / text TTY login where no session bus exists yet, serves the control
+/// socket cleanly until shutdown.
 pub async fn run_dbus_service(state: Arc<DaemonState>) -> anyhow::Result<()> {
+    if !has_session_bus_endpoint() {
+        let mut last_gen = state.sync_gen();
+        while let Some(new_gen) = state.wait_shutdown_or_sync(last_gen).await {
+            last_gen = new_gen;
+        }
+        return Ok(());
+    }
+
     let conn = Builder::session()
         .name(BUS_NAME)
         .allow_name_replacements(false)
