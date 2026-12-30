@@ -94,6 +94,10 @@ pub enum ControlRequest {
     },
     PamSessionOpen,
     PamSessionClose,
+    /// The session bus of a desktop, from the `recsecret serve` that the bus started.
+    JoinBus {
+        env: BTreeMap<String, String>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -155,8 +159,8 @@ pub fn try_send(req: &ControlRequest) -> Option<Result<ControlResponse>> {
 
 /// Acquires the exclusive `serve.lock` and binds the control socket WITHOUT spawning threads,
 /// so the caller can install the seccomp filter across the entire process BEFORE any worker
-/// thread starts (review items 6 and 18).
-pub fn bind_control_server() -> Result<(ServeLock, UnixListener)> {
+/// thread starts (review items 6 and 18). `None` when another `recsecret serve` runs.
+pub fn bind_control_server() -> Result<Option<(ServeLock, UnixListener)>> {
     let dir = runtime_dir()?;
     fs::create_dir_all(&dir)?;
     let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
@@ -170,10 +174,10 @@ pub fn bind_control_server() -> Result<(ServeLock, UnixListener)> {
         .mode(0o600)
         .open(&lock_path)
         .with_context(|| format!("opening '{}'", lock_path.display()))?;
-    // Non-blocking exclusive lock: refuse immediately if another `recsecret serve` runs.
+    // Non-blocking exclusive lock: at most one `recsecret serve` of an account runs.
     let rc = unsafe { libc::flock(lock_file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
-        bail!("another recsecret serve process is already running");
+        return Ok(None);
     }
 
     let sock_path = dir.join("control");
@@ -185,13 +189,13 @@ pub fn bind_control_server() -> Result<(ServeLock, UnixListener)> {
         .with_context(|| format!("binding control socket '{}'", sock_path.display()))?;
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
 
-    Ok((
+    Ok(Some((
         ServeLock {
             _file: lock_file,
             socket_path: sock_path,
         },
         listener,
-    ))
+    )))
 }
 
 /// Starts accepting connections on the already-bound control socket listener.
@@ -583,5 +587,9 @@ fn dispatch(state: &Arc<DaemonState>, req: ControlRequest) -> ControlResponse {
             let exiting = state.pam_session_close();
             ok_val(serde_json::json!({ "exiting": exiting }))
         }
+        ControlRequest::JoinBus { env } => match state.offer_bus(env) {
+            Ok(()) => ok_val(serde_json::json!({ "joined": true })),
+            Err(e) => err(e),
+        },
     }
 }

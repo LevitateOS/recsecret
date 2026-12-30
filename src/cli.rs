@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use zeroize::Zeroizing;
 
 use crate::control::{bind_control_server, spawn_control_accept_loop, try_send, ControlRequest};
-use crate::daemon::DaemonState;
+use crate::daemon::{DaemonState, DESKTOP_VARS};
 use crate::dbus_service::run_dbus_service;
 use crate::format::{parse_envelope, ParseError, MAX_SECRET_BYTES};
 use crate::mem::{read_password, read_password_tty, read_secret_bytes};
@@ -119,11 +119,39 @@ fn parse_attrs(raw: &[String]) -> Result<BTreeMap<String, String>> {
     Ok(map)
 }
 
+/// `recsecret serve` while another one runs: the login started that one, maybe before the
+/// desktop had its bus. It gets the bus this one was started on, and this one ends when the
+/// store is there.
+fn hand_over_bus() -> Result<()> {
+    let env: BTreeMap<String, String> = DESKTOP_VARS
+        .iter()
+        .filter_map(|k| Some((k.to_string(), std::env::var(k).ok().filter(|v| !v.is_empty())?)))
+        .collect();
+    if !env.contains_key("DBUS_SESSION_BUS_ADDRESS") {
+        bail!("another recsecret serve process is already running");
+    }
+    let request = ControlRequest::JoinBus { env };
+    // It holds the lock a moment before its socket is there.
+    for _ in 0..50 {
+        if let Some(response) = try_send(&request) {
+            let response = response?;
+            if !response.ok {
+                bail!("{}", response.error.unwrap_or_default());
+            }
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    bail!("another recsecret serve process is already running and does not answer")
+}
+
 pub fn run(cli: Cli) -> Result<()> {
     if let Command::Serve { ephemeral } = cli.command {
         // Review item 6: acquire exclusive serve.lock and bind control socket before
         // touching anything or spawning threads.
-        let (_serve_lock, listener) = bind_control_server()?;
+        let Some((_serve_lock, listener)) = bind_control_server()? else {
+            return hand_over_bus();
+        };
         // Review item 18: install seccomp with SECCOMP_FILTER_FLAG_TSYNC BEFORE spawning
         // any worker thread, and fail loudly if it cannot be applied.
         apply_openrc_sandbox().context("applying OpenRC seccomp sandbox")?;

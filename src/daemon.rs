@@ -107,7 +107,25 @@ pub struct InnerState {
     pub shutdown_waker: Option<Waker>,
     /// Generation bumped whenever store state changes outside D-Bus (control socket / PAM).
     pub sync_gen: u64,
+    /// A session bus that a second `recsecret serve` hands over ([`BusOffer`]).
+    pub bus_offer: Option<BusOffer>,
+    /// The desktop's variables that came with that bus, for `recsecret-ask`.
+    pub desktop_env: BTreeMap<String, String>,
     pub sync_waker: Option<Waker>,
+}
+
+/// The variables that say where the desktop of a session is.
+pub const DESKTOP_VARS: [&str; 5] =
+    ["DBUS_SESSION_BUS_ADDRESS", "DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_CURRENT_DESKTOP"];
+
+/// The session bus of a desktop that started after the login did: on OpenRC the login
+/// starts `recsecret serve` before there is a bus, and the bus starts a second one when a
+/// program asks for its passwords. That one hands its bus to the first and ends.
+pub struct BusOffer {
+    /// Its [`DESKTOP_VARS`], the bus's address among them.
+    pub env: BTreeMap<String, String>,
+    /// Whether the store is on that bus now, or why not.
+    pub answer: std::sync::mpsc::Sender<Result<(), String>>,
 }
 
 pub struct DaemonState {
@@ -147,6 +165,8 @@ impl DaemonState {
                 shutdown: false,
                 shutdown_waker: None,
                 sync_gen: 0,
+                bus_offer: None,
+                desktop_env: BTreeMap::new(),
                 sync_waker: None,
             }),
             unlock_cv: Condvar::new(),
@@ -359,7 +379,37 @@ impl DaemonState {
         false
     }
 
-    pub fn has_display() -> bool {
+    /// Hands a session bus to the thread that serves the store, and waits until it is on it.
+    pub fn offer_bus(&self, env: BTreeMap<String, String>) -> Result<(), String> {
+        let (answer, answered) = std::sync::mpsc::channel();
+        {
+            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            guard.bus_offer = Some(BusOffer { env, answer });
+            self.wake_sync_locked(&mut guard);
+        }
+        answered
+            .recv_timeout(Duration::from_secs(10))
+            .unwrap_or_else(|_| Err("the running recsecret did not take the session bus".to_string()))
+    }
+
+    /// The offered bus, when there is one. What was registered on the bus before it is forgotten.
+    pub fn take_bus_offer(&self) -> Option<BusOffer> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let offer = guard.bus_offer.take()?;
+        guard.desktop_env = offer.env.clone();
+        guard.registered_collections.clear();
+        guard.registered_items.clear();
+        guard.sessions.clear();
+        guard.prompts.clear();
+        guard.locked_searches.clear();
+        Some(offer)
+    }
+
+    pub fn has_display(&self) -> bool {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if ["WAYLAND_DISPLAY", "DISPLAY"].iter().any(|k| guard.desktop_env.contains_key(*k)) {
+            return true;
+        }
         let has_env = |k: &str| std::env::var_os(k).is_some_and(|v| !v.is_empty());
         has_env("WAYLAND_DISPLAY") || has_env("DISPLAY")
     }

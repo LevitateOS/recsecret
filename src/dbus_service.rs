@@ -1263,7 +1263,7 @@ impl PromptIface {
         };
 
         // Q4: nobody can answer when there is no graphical display.
-        if !DaemonState::has_display() {
+        if !self.state.has_display() {
             {
                 let mut g = self.state.inner.lock().unwrap_or_else(|e| e.into_inner());
                 g.question_state = QuestionState::NobodyCanAnswer;
@@ -1481,7 +1481,9 @@ fn run_prompt_dialog(state: &Arc<DaemonState>, caller: &str, mode: PromptMode) -
         PromptMode::Unlock | PromptMode::CreateStore => "unlock",
         PromptMode::OtherPassword => "other-password",
     };
+    let desktop_env = state.inner.lock().unwrap_or_else(|e| e.into_inner()).desktop_env.clone();
     let mut child = match Command::new(&ask_bin)
+        .envs(desktop_env)
         .args(["--caller", caller, "--store", "Login", "--mode", mode_arg])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1869,18 +1871,40 @@ fn has_session_bus_endpoint() -> bool {
 
 /// Starts the Secret Service on the session D-Bus without replacing an existing owner
 /// (review item 6) and waits asynchronously for shutdown or sync wakeups (review item 1).
-/// On a headless / text TTY login where no session bus exists yet, serves the control
-/// socket cleanly until shutdown.
+/// Where no session bus exists yet (a text login, or a login that starts its desktop's bus
+/// later), it serves the control socket alone, until another `recsecret serve` hands over
+/// a bus ([`crate::daemon::BusOffer`]). The bus handed over last is the one it is on.
 pub async fn run_dbus_service(state: Arc<DaemonState>) -> anyhow::Result<()> {
-    if !has_session_bus_endpoint() {
-        let mut last_gen = state.sync_gen();
-        while let Some(new_gen) = state.wait_shutdown_or_sync(last_gen).await {
-            last_gen = new_gen;
+    let mut last_gen = state.sync_gen();
+    let mut bus = if has_session_bus_endpoint() {
+        Some(join_bus(&state, Builder::session()).await?)
+    } else {
+        None
+    };
+    loop {
+        if let Some(offer) = state.take_bus_offer() {
+            if let Some(before) = bus.take() {
+                let _ = before.release_name(BUS_NAME).await;
+                let _ = before.close().await;
+            }
+            let address = offer.env.get("DBUS_SESSION_BUS_ADDRESS").map(String::as_str).unwrap_or_default();
+            let joined = join_bus(&state, Builder::address(address)).await;
+            let _ = offer.answer.send(joined.as_ref().map(|_| ()).map_err(|e| format!("{e:#}")));
+            bus = joined.ok();
         }
-        return Ok(());
+        if let Some(conn) = &bus {
+            sync_disk_objects(&state, conn).await;
+        }
+        match state.wait_shutdown_or_sync(last_gen).await {
+            Some(new_gen) => last_gen = new_gen,
+            None => return Ok(()),
+        }
     }
+}
 
-    let conn = Builder::session()
+/// Claims the name of the Secret Service on a session bus and puts its objects there.
+async fn join_bus(state: &Arc<DaemonState>, builder: Builder<'_>) -> anyhow::Result<Connection> {
+    let conn = builder
         .name(BUS_NAME)
         .allow_name_replacements(false)
         .replace_existing_names(false)
@@ -1892,7 +1916,7 @@ pub async fn run_dbus_service(state: Arc<DaemonState>) -> anyhow::Result<()> {
         .at(
             SERVICE_PATH,
             ServiceIface {
-                state: Arc::clone(&state),
+                state: Arc::clone(state),
                 conn: conn.clone(),
             },
         )
@@ -1905,7 +1929,7 @@ pub async fn run_dbus_service(state: Arc<DaemonState>) -> anyhow::Result<()> {
             .at(
                 col_path(id).as_str(),
                 CollectionIface {
-                    state: Arc::clone(&state),
+                    state: Arc::clone(state),
                     conn: conn.clone(),
                     id: id.to_string(),
                     is_alias: false,
@@ -1918,7 +1942,7 @@ pub async fn run_dbus_service(state: Arc<DaemonState>) -> anyhow::Result<()> {
             .at(
                 format!("{ALIAS_PREFIX}{alias}").as_str(),
                 CollectionIface {
-                    state: Arc::clone(&state),
+                    state: Arc::clone(state),
                     conn: conn.clone(),
                     id: alias.to_string(),
                     is_alias: true,
@@ -1926,11 +1950,11 @@ pub async fn run_dbus_service(state: Arc<DaemonState>) -> anyhow::Result<()> {
             )
             .await?;
     }
-    sync_disk_objects(&state, &conn).await;
+    sync_disk_objects(state, &conn).await;
 
     // Watch for client disconnects (`NameOwnerChanged`) to clean up sessions and placeholders.
     let conn_watch = conn.clone();
-    let state_watch = Arc::clone(&state);
+    let state_watch = Arc::clone(state);
     std::thread::spawn(move || {
         zbus::block_on(async move {
             let Ok(proxy) = zbus::fdo::DBusProxy::new(&conn_watch).await else {
@@ -1978,12 +2002,7 @@ pub async fn run_dbus_service(state: Arc<DaemonState>) -> anyhow::Result<()> {
         });
     });
 
-    let mut last_gen = state.sync_gen();
-    while let Some(new_gen) = state.wait_shutdown_or_sync(last_gen).await {
-        last_gen = new_gen;
-        sync_disk_objects(&state, &conn).await;
-    }
-    Ok(())
+    Ok(conn)
 }
 
 async fn next_stream<S: Stream + Unpin>(stream: &mut S) -> Option<S::Item> {

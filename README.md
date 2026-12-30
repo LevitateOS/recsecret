@@ -58,6 +58,9 @@ returns `PAM_IGNORE` on every path so it never blocks a login.
 
 - **Normal password login:** opens the store (`K1`) with Argon2id running in
   the background while the desktop starts.
+- **A desktop whose bus starts after the login** (OpenRC): the bus starts a second
+  `recsecret serve` when a program asks for a password. That one hands its bus to
+  the running one and ends.
 - **Password change:** renews the `password` lock when the user changes their
   own password. If root changed the password, the next login enters `K3`
   (`other_password`) and asks once for the old password.
