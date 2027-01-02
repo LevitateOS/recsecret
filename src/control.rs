@@ -2,13 +2,61 @@ use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use zeroize::Zeroizing;
+
+/// Maximum concurrent client threads handling control socket requests.
+const MAX_CONTROL_CLIENTS: usize = 32;
+/// Maximum request or response line size on the control socket (2 MiB).
+const MAX_CONTROL_LINE_BYTES: u64 = 2 * 1024 * 1024;
+/// Socket read/write timeout for control connections.
+const CONTROL_TIMEOUT: Duration = Duration::from_secs(30);
+
+mod zeroizing_serde {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(val: &Zeroizing<String>, s: S) -> Result<S::Ok, S::Error> {
+        val.as_str().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(d).map(Zeroizing::new)
+    }
+
+    pub mod opt {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            val: &Option<Zeroizing<String>>,
+            s: S,
+        ) -> Result<S::Ok, S::Error> {
+            val.as_deref().map(String::as_str).serialize(s)
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            d: D,
+        ) -> Result<Option<Zeroizing<String>>, D::Error> {
+            Option::<String>::deserialize(d).map(|o| o.map(Zeroizing::new))
+        }
+    }
+}
+
+fn read_bounded_line(stream: UnixStream, buf: &mut Zeroizing<String>) -> Result<usize> {
+    let mut reader = BufReader::new(stream.take(MAX_CONTROL_LINE_BYTES + 1));
+    let n = reader.read_line(buf)?;
+    if n as u64 > MAX_CONTROL_LINE_BYTES || buf.len() as u64 > MAX_CONTROL_LINE_BYTES {
+        bail!("control message exceeds limit of {MAX_CONTROL_LINE_BYTES} bytes");
+    }
+    Ok(n)
+}
 
 use crate::daemon::DaemonState;
 use crate::format::{parse_envelope, try_unlock_password, decrypt_payload, ParseError};
@@ -58,11 +106,12 @@ pub enum ControlRequest {
         item_type: String,
         content_type: String,
         attrs: BTreeMap<String, String>,
-        secret_b64: String,
+        #[serde(with = "zeroizing_serde")]
+        secret_b64: Zeroizing<String>,
         replace: bool,
         account_lock: bool,
-        #[serde(default)]
-        new_store_password: Option<String>,
+        #[serde(default, with = "zeroizing_serde::opt")]
+        new_store_password: Option<Zeroizing<String>>,
     },
     Remove {
         name: String,
@@ -70,27 +119,33 @@ pub enum ControlRequest {
     },
     Unlock {
         account: bool,
-        password: Option<String>,
+        #[serde(default, with = "zeroizing_serde::opt")]
+        password: Option<Zeroizing<String>>,
     },
     Lock,
     Import {
         file: String,
         format: String,
-        password: Option<String>,
+        #[serde(default, with = "zeroizing_serde::opt")]
+        password: Option<Zeroizing<String>>,
     },
     StartNew {
-        password: String,
+        #[serde(with = "zeroizing_serde")]
+        password: Zeroizing<String>,
     },
     PamUnlockPassword {
-        password: String,
+        #[serde(with = "zeroizing_serde")]
+        password: Zeroizing<String>,
         track_session: bool,
     },
     PamUnlockAccount {
         track_session: bool,
     },
     PamChangePassword {
-        old_password: String,
-        new_password: String,
+        #[serde(with = "zeroizing_serde")]
+        old_password: Zeroizing<String>,
+        #[serde(with = "zeroizing_serde")]
+        new_password: Zeroizing<String>,
     },
     PamSessionOpen,
     PamSessionClose,
@@ -144,12 +199,13 @@ pub fn try_send(req: &ControlRequest) -> Option<Result<ControlResponse>> {
         return Some(Err(e));
     }
     let res = (|| -> Result<ControlResponse> {
+        let _ = stream.set_read_timeout(Some(CONTROL_TIMEOUT));
+        let _ = stream.set_write_timeout(Some(CONTROL_TIMEOUT));
         let line = Zeroizing::new(serde_json::to_string(req)?);
         writeln!(stream, "{}", line.as_str())?;
         stream.flush()?;
-        let mut reader = BufReader::new(stream);
         let mut resp = Zeroizing::new(String::new());
-        reader.read_line(&mut resp)?;
+        read_bounded_line(stream, &mut resp)?;
         let parsed: ControlResponse =
             serde_json::from_str(&resp).context("parsing control socket response")?;
         Ok(parsed)
@@ -162,8 +218,28 @@ pub fn try_send(req: &ControlRequest) -> Option<Result<ControlResponse>> {
 /// thread starts (review items 6 and 18). `None` when another `recsecret serve` runs.
 pub fn bind_control_server() -> Result<Option<(ServeLock, UnixListener)>> {
     let dir = runtime_dir()?;
-    fs::create_dir_all(&dir)?;
-    let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+    if !dir.exists() {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .with_context(|| format!("creating '{}'", dir.display()))?;
+    }
+    let meta = fs::symlink_metadata(&dir)
+        .with_context(|| format!("inspecting '{}'", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        bail!("control directory '{}' is not a directory", dir.display());
+    }
+    let my_uid = unsafe { libc::geteuid() };
+    if meta.uid() != my_uid {
+        bail!(
+            "control directory '{}' is owned by uid {} (expected {my_uid})",
+            dir.display(),
+            meta.uid()
+        );
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))
+        .with_context(|| format!("restricting '{}'", dir.display()))?;
 
     let lock_path = dir.join("serve.lock");
     let lock_file = OpenOptions::new()
@@ -172,6 +248,7 @@ pub fn bind_control_server() -> Result<Option<(ServeLock, UnixListener)>> {
         .read(true)
         .write(true)
         .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(&lock_path)
         .with_context(|| format!("opening '{}'", lock_path.display()))?;
     // Non-blocking exclusive lock: at most one `recsecret serve` of an account runs.
@@ -185,7 +262,11 @@ pub fn bind_control_server() -> Result<Option<(ServeLock, UnixListener)>> {
         // Safe to unlink now that we hold the exclusive serve.lock.
         let _ = fs::remove_file(&sock_path);
     }
-    let listener = UnixListener::bind(&sock_path)
+    // Create the socket with mode 0600 from birth (restoring umask immediately).
+    let old_umask = unsafe { libc::umask(0o077) };
+    let bound = UnixListener::bind(&sock_path);
+    unsafe { libc::umask(old_umask) };
+    let listener = bound
         .with_context(|| format!("binding control socket '{}'", sock_path.display()))?;
     let _ = fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600));
 
@@ -198,16 +279,41 @@ pub fn bind_control_server() -> Result<Option<(ServeLock, UnixListener)>> {
     )))
 }
 
+struct ActiveClientGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveClientGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// Starts accepting connections on the already-bound control socket listener.
 pub fn spawn_control_accept_loop(listener: UnixListener, state: Arc<DaemonState>) {
+    let active = Arc::new(AtomicUsize::new(0));
     std::thread::spawn(move || {
         for incoming in listener.incoming() {
-            let Ok(stream) = incoming else { continue };
+            let Ok(mut stream) = incoming else { continue };
             if verify_peer_uid(&stream).is_err() {
                 continue;
             }
+            let prev = active.fetch_add(1, Ordering::AcqRel);
+            if prev >= MAX_CONTROL_CLIENTS {
+                active.fetch_sub(1, Ordering::Release);
+                let resp = ControlResponse {
+                    ok: false,
+                    error: Some("server busy: too many concurrent control connections".to_string()),
+                    data: None,
+                };
+                if let Ok(out) = serde_json::to_string(&resp) {
+                    let _ = writeln!(stream, "{out}");
+                    let _ = stream.flush();
+                }
+                continue;
+            }
+            let guard = ActiveClientGuard(Arc::clone(&active));
             let st = Arc::clone(&state);
             std::thread::spawn(move || {
+                let _guard = guard;
                 let _ = handle_client(stream, st);
             });
         }
@@ -215,10 +321,21 @@ pub fn spawn_control_accept_loop(listener: UnixListener, state: Arc<DaemonState>
 }
 
 fn handle_client(mut stream: UnixStream, state: Arc<DaemonState>) -> Result<()> {
+    let _ = stream.set_read_timeout(Some(CONTROL_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(CONTROL_TIMEOUT));
     let reader_stream = stream.try_clone()?;
-    let mut reader = BufReader::new(reader_stream);
     let mut line = Zeroizing::new(String::new());
-    reader.read_line(&mut line)?;
+    if let Err(e) = read_bounded_line(reader_stream, &mut line) {
+        let resp = ControlResponse {
+            ok: false,
+            error: Some(format!("invalid request: {e}")),
+            data: None,
+        };
+        let out = Zeroizing::new(serde_json::to_string(&resp)?);
+        let _ = writeln!(stream, "{}", out.as_str());
+        let _ = stream.flush();
+        return Ok(());
+    }
     let req: ControlRequest = match serde_json::from_str(&line) {
         Ok(r) => r,
         Err(e) => {
@@ -325,12 +442,11 @@ fn dispatch(state: &Arc<DaemonState>, req: ControlRequest) -> ControlResponse {
         } => {
             state.wait_for_unlock();
             use base64::Engine;
-            let secret_b64 = Zeroizing::new(secret_b64);
             let Ok(secret) = base64::engine::general_purpose::STANDARD.decode(secret_b64.as_str()) else {
                 return err("invalid base64 secret".to_string());
             };
             let secret = Zeroizing::new(secret);
-            let new_pw = new_store_password.map(Zeroizing::new);
+            let new_pw = new_store_password;
             let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
             if g.store.state() == StoreState::NoneYet {
                 if account_lock {
@@ -380,7 +496,6 @@ fn dispatch(state: &Arc<DaemonState>, req: ControlRequest) -> ControlResponse {
             let res = if account {
                 g.store.unlock_with_account()
             } else if let Some(pw) = password {
-                let pw = Zeroizing::new(pw);
                 if pw.is_empty() {
                     return err("password cannot be empty".to_string());
                 }
@@ -409,7 +524,7 @@ fn dispatch(state: &Arc<DaemonState>, req: ControlRequest) -> ControlResponse {
             password,
         } => {
             state.wait_for_unlock();
-            let pw = password.map(Zeroizing::new);
+            let pw = password;
             let path = std::path::Path::new(&file);
             let bytes = match crate::migrate::read_bounded(path) {
                 Ok(b) => b,
@@ -545,9 +660,8 @@ fn dispatch(state: &Arc<DaemonState>, req: ControlRequest) -> ControlResponse {
             }))
         }
         ControlRequest::StartNew { password } => {
-            let pw = Zeroizing::new(password);
             let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match g.store.start_new(pw.as_bytes()) {
+            match g.store.start_new(password.as_bytes()) {
                 Ok(archived) => ok_val(serde_json::json!({ "started_new": true, "archived": archived })),
                 Err(e) => err(format!("{e:#}")),
             }
@@ -556,7 +670,7 @@ fn dispatch(state: &Arc<DaemonState>, req: ControlRequest) -> ControlResponse {
             password,
             track_session,
         } => {
-            let pw = Zeroizing::new(password.into_bytes());
+            let pw = Zeroizing::new(password.as_bytes().to_vec());
             state.start_pam_password_unlock(pw, track_session);
             ok_val(serde_json::json!({ "accepted": true }))
         }
@@ -571,10 +685,11 @@ fn dispatch(state: &Arc<DaemonState>, req: ControlRequest) -> ControlResponse {
             new_password,
         } => {
             state.wait_for_unlock();
-            let old_pw = Zeroizing::new(old_password);
-            let new_pw = Zeroizing::new(new_password);
             let mut g = state.inner.lock().unwrap_or_else(|e| e.into_inner());
-            match g.store.change_password(old_pw.as_bytes(), new_pw.as_bytes()) {
+            match g
+                .store
+                .change_password(old_password.as_bytes(), new_password.as_bytes())
+            {
                 Ok(changed) => ok_val(serde_json::json!({ "changed": changed })),
                 Err(e) => err(format!("{e:#}")),
             }

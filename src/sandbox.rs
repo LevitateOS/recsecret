@@ -4,7 +4,7 @@
 /// Must be called after creating the listening control socket and before serving requests.
 pub fn apply_openrc_sandbox() -> std::io::Result<()> {
     // Under systemd the unit file applies PrivateNetwork/ProtectSystem/etc.
-    if std::env::var_os("INVOCATION_ID").is_some() {
+    if std::path::Path::new("/run/systemd/system").exists() {
         return Ok(());
     }
     #[cfg(target_arch = "x86_64")]
@@ -30,6 +30,9 @@ fn apply_seccomp_x86_64() -> std::io::Result<()> {
         | libc::CLONE_NEWNET
         | libc::CLONE_NEWCGROUP) as u32;
     const REFUSED: &[libc::c_long] = &[
+        libc::SYS_io_uring_setup,
+        libc::SYS_io_uring_enter,
+        libc::SYS_io_uring_register,
         libc::SYS_ptrace,
         libc::SYS_mount,
         libc::SYS_umount2,

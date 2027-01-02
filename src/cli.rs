@@ -641,7 +641,7 @@ fn try_cli_via_daemon(cli: &Cli) -> Result<Option<()>> {
                 } else {
                     read_password("New store password: ")?
                 };
-                Some(pw.to_string())
+                Some(pw)
             } else {
                 None
             };
@@ -652,7 +652,7 @@ fn try_cli_via_daemon(cli: &Cli) -> Result<Option<()>> {
                 item_type: item_type.clone(),
                 content_type: content_type.clone(),
                 attrs: parse_attrs(attrs)?,
-                secret_b64: b64.to_string(),
+                secret_b64: b64,
                 replace: *replace,
                 account_lock: *account_lock,
                 new_store_password,
@@ -699,7 +699,7 @@ fn try_cli_via_daemon(cli: &Cli) -> Result<Option<()>> {
             let pw = if *account {
                 None
             } else {
-                Some(read_password("Password: ")?.to_string())
+                Some(read_password("Password: ")?)
             };
             let req = ControlRequest::Unlock {
                 account: *account,
@@ -756,7 +756,7 @@ fn try_cli_via_daemon(cli: &Cli) -> Result<Option<()>> {
             let pw = if detected == "gnome-plaintext" {
                 None
             } else {
-                Some(read_password("Import file password: ")?.to_string())
+                Some(read_password("Import file password: ")?)
             };
             let req = ControlRequest::Import {
                 file: abs.display().to_string(),
@@ -790,7 +790,7 @@ fn try_cli_via_daemon(cli: &Cli) -> Result<Option<()>> {
                 return Ok(None);
             };
             let _ = status_res?;
-            let pw = read_password("New store password: ")?.to_string();
+            let pw = read_password("New store password: ")?;
             let resp = try_send(&ControlRequest::StartNew { password: pw })
                 .context("control socket disappeared")??;
             if !resp.ok {

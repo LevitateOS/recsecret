@@ -43,7 +43,7 @@ unsafe impl Send for LockedPage {}
 unsafe impl Sync for LockedPage {}
 
 impl LockedPage {
-    fn alloc(bytes: &[u8]) -> Self {
+    fn alloc(bytes: &[u8]) -> Result<Self> {
         let mapped_len = round_up_page(bytes.len());
         // SAFETY: anonymous private mapping, read/write, checked against MAP_FAILED.
         let raw = unsafe {
@@ -57,7 +57,10 @@ impl LockedPage {
             )
         };
         if raw == libc::MAP_FAILED {
-            panic!("failed to allocate locked secret page");
+            bail!(
+                "failed to allocate locked secret page: {}",
+                io::Error::last_os_error()
+            );
         }
         let ptr = raw as *mut u8;
         unsafe {
@@ -67,11 +70,11 @@ impl LockedPage {
                 ptr::copy_nonoverlapping(bytes.as_ptr(), ptr, bytes.len());
             }
         }
-        Self {
+        Ok(Self {
             ptr,
             mapped_len,
             data_len: bytes.len(),
-        }
+        })
     }
 
     fn as_slice(&self) -> &[u8] {
@@ -103,7 +106,7 @@ impl Drop for LockedPage {
 
 impl Clone for LockedPage {
     fn clone(&self) -> Self {
-        Self::alloc(self.as_slice())
+        Self::alloc(self.as_slice()).expect("failed to clone locked secret page")
     }
 }
 
@@ -115,16 +118,24 @@ pub struct SensitiveBytes {
 }
 
 impl SensitiveBytes {
-    pub fn new(mut bytes: Vec<u8>) -> Self {
-        let page = LockedPage::alloc(&bytes);
+    pub fn try_new(mut bytes: Vec<u8>) -> Result<Self> {
+        let res = LockedPage::alloc(&bytes);
         bytes.zeroize();
-        Self { page }
+        Ok(Self { page: res? })
+    }
+
+    pub fn new(bytes: Vec<u8>) -> Self {
+        Self::try_new(bytes).expect("failed to allocate locked secret buffer")
+    }
+
+    pub fn try_from_slice(slice: &[u8]) -> Result<Self> {
+        Ok(Self {
+            page: LockedPage::alloc(slice)?,
+        })
     }
 
     pub fn from_slice(slice: &[u8]) -> Self {
-        Self {
-            page: LockedPage::alloc(slice),
-        }
+        Self::try_from_slice(slice).expect("failed to allocate locked secret buffer")
     }
 
     pub fn as_slice(&self) -> &[u8] {
@@ -153,10 +164,14 @@ pub struct MasterKey {
 }
 
 impl MasterKey {
-    pub fn new(mut raw: [u8; 32]) -> Self {
-        let page = LockedPage::alloc(&raw);
+    pub fn try_new(mut raw: [u8; 32]) -> Result<Self> {
+        let res = LockedPage::alloc(&raw);
         raw.zeroize();
-        Self { page }
+        Ok(Self { page: res? })
+    }
+
+    pub fn new(raw: [u8; 32]) -> Self {
+        Self::try_new(raw).expect("failed to allocate locked master key")
     }
 
     pub fn random() -> Self {
@@ -266,7 +281,7 @@ pub fn read_secret_bytes(prompt: &str, max_bytes: usize) -> Result<SensitiveByte
         if pw.len() > max_bytes {
             bail!("secret exceeds limit of {max_bytes} bytes");
         }
-        Ok(SensitiveBytes::from_slice(pw.as_bytes()))
+        Ok(SensitiveBytes::try_from_slice(pw.as_bytes())?)
     } else {
         let mut buf = Zeroizing::new(Vec::new());
         let mut handle = stdin.lock().take((max_bytes as u64).saturating_add(1));
@@ -283,7 +298,7 @@ pub fn read_secret_bytes(prompt: &str, max_bytes: usize) -> Result<SensitiveByte
                 buf.pop();
             }
         }
-        Ok(SensitiveBytes::from_slice(&buf))
+        Ok(SensitiveBytes::try_from_slice(&buf)?)
     }
 }
 
